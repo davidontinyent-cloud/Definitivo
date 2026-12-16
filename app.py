@@ -4,12 +4,13 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
+import plotly.colors as pc
 import matplotlib.pyplot as plt
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
-from scipy.stats import f_oneway
+from scipy.stats import f_oneway, pearsonr, spearmanr
 
 # ---------------------------------------------------------
 # 1. CONFIGURACIÓN E INTERFAZ
@@ -24,7 +25,6 @@ st.title("Nuevo ensayo a fisuración SMCI")
 
 st.markdown(
     "El dashboard permite explorar gráficamente los resultados obtenidos mediante el ensayo de tracción indirecta (IT). "
-    
 )
 
 col_desc1, col_desc2 = st.columns(2)
@@ -34,6 +34,8 @@ with col_desc1:
 - **Pestaña 1 (Justificación):** únicamente mezclas base **AC16**, **AC22**, **BBTM11B** y **SMA16**.
 - **Pestaña 2 (Validación):** todas las mezclas disponibles para validar si el índice es coherente con los cambios de betún, la introducción de material reciclado y aditivos.
 - **Pestaña 3 (Durabilidad):** únicamente mezclas con estados **Control y E2** disponibles.
+- **Pestaña 4 (Análisis de Pista):** estudio paramétrico (**RD, PRD, WTS, Φ**) y evaluación de indicadores de rodera (**I₁** e **I₂**).
+- **Pestaña 5 (Diagrama BMD):** diagrama de trayectorias (**I₁ vs. SMCI**) con zonas de diseño PG-3 para clima medio y escala de durabilidad en flechas.
     """)
 with col_desc2:
     st.info("""
@@ -127,6 +129,67 @@ def cargar_datos():
     except Exception as e:
         st.error(f"Hubo un error cargando el archivo de datos: {e}")
         st.stop()
+
+
+@st.cache_data
+def cargar_datos_pista():
+    archivo_pista = None
+    for candidato in ['pista.xlsx', 'pista_2.xlsx']:
+        if os.path.exists(candidato):
+            archivo_pista = candidato
+            break
+
+    if archivo_pista is None:
+        return None
+
+    try:
+        df_p = pd.read_excel(archivo_pista, engine='openpyxl')
+        df_p.columns = df_p.columns.astype(str).str.strip()
+        df_p = df_p.replace('-', np.nan)
+
+        # Compatibilidad entre nombres antiguos y nuevos de columnas
+        rename_map = {
+            'PRD%': 'PRD',
+            'WTSreg': 'WTS',
+            'Factor de forma': 'Factor_forma'
+        }
+        df_p = df_p.rename(columns={k: v for k, v in rename_map.items() if k in df_p.columns})
+
+        for col in df_p.columns:
+            if df_p[col].dtype == 'object':
+                df_p[col] = [val.strip() if isinstance(val, str) else val for val in df_p[col]]
+
+        for col in ['RD', 'PRD', 'WTS', 'Factor_forma']:
+            if col in df_p.columns:
+                df_p[col] = pd.to_numeric(df_p[col], errors='coerce')
+
+        # Indicadores de resistencia a deformaciones plásticas (I1 e I2)
+        if {'PRD', 'WTS'}.issubset(df_p.columns):
+            denom_pw = (df_p['PRD'] * df_p['WTS']).replace(0, np.nan)
+            df_p['I1'] = 1.0 / denom_pw
+            if 'Factor_forma' in df_p.columns:
+                df_p['I2'] = df_p['Factor_forma'] / denom_pw
+                df_p['RDI'] = df_p['I2']
+
+        if 'Mezcla' in df_p.columns:
+            df_p['Tipo_Mezcla'] = df_p['Mezcla'].apply(obtener_tipo_mezcla)
+
+        if {'Mezcla', 'RAP', 'Envejecimiento'}.issubset(df_p.columns):
+            df_p['Todas'] = (
+                df_p['Mezcla'] + " | RAP: " + df_p['RAP'].astype(str) +
+                " | Env: " + df_p['Envejecimiento'].astype(str)
+            )
+            df_p['Mezcla_RAP'] = df_p['Mezcla'] + " (" + df_p['RAP'].astype(str) + ")"
+            df_p['Etiqueta_Corta'] = (
+                df_p['Mezcla'] + " " +
+                df_p['RAP'].astype(str).str.replace('Sin_RAP', '0%RA', regex=False).str.replace('Con_RAP', 'RA', regex=False) +
+                " " + df_p['Envejecimiento'].astype(str)
+            )
+
+        return df_p.reset_index(drop=True)
+    except Exception as e:
+        st.warning(f"Error cargando '{archivo_pista}': {e}")
+        return None
 
 
 @st.cache_data
@@ -249,6 +312,7 @@ def obtener_curvas_ejemplo():
 # --- CARGA Y CÁLCULO DE PARÁMETROS DERIVADOS (DATASET COMPLETO) ---
 df = cargar_datos()
 df = agregar_centroide_prepico(df)
+df_pista = cargar_datos_pista()
 
 if 'm75' in df.columns:
     df['abs_m75'] = df['m75'].abs()
@@ -276,10 +340,12 @@ st.markdown("---")
 # ---------------------------------------------------------
 # 3. PESTAÑAS DE NAVEGACIÓN
 # ---------------------------------------------------------
-tab_justificacion, tab_validacion, tab_durabilidad = st.tabs([
+tab_justificacion, tab_validacion, tab_durabilidad, tab_pista, tab_bmd = st.tabs([
     "Justificación del Índice",
     "Validación del Índice",
-    "Análisis de Durabilidad"
+    "Análisis de Durabilidad",
+    "Análisis de Pista (RDI)",
+    "Diagrama BMD (I₁ vs. SMCI)"
 ])
 
 # --- PESTAÑA 1: JUSTIFICACIÓN DEL ÍNDICE ---
@@ -699,3 +765,783 @@ with tab_durabilidad:
                 st.warning("Faltan columnas de estado 'Control' o 'E2' para calcular la durabilidad.")
         except Exception as e:
             st.warning(f"No se pudo generar el espacio de durabilidad: {e}")
+
+# --- PESTAÑA 4: ANÁLISIS DE PISTA (UNE-EN 12697-22) ---
+with tab_pista:
+    st.header("4. Evaluación del Ensayo de Pista (UNE-EN 12697-22)")
+
+    if df_pista is None or df_pista.empty:
+        st.warning("No se encontró el archivo 'pista.xlsx' (ni 'pista_2.xlsx') o está vacío. Asegúrate de que esté en el mismo directorio.")
+    else:
+        st.caption(f"Base de datos de pista activa: **{len(df_pista)} registros** ({df_pista['Mezcla'].nunique()} mezclas distintas).")
+
+        with st.expander("Criterios técnicos del ensayo de pista y formulación de indicadores", expanded=False):
+            st.markdown(
+                """
+- **Tramo de análisis (5.000–10.000 ciclos):** la pendiente de deformación (`WTS`) en la segunda mitad aísla la fluencia viscoplástica estacionaria del reacomodo inicial (0–5.000 ciclos), que queda ya integrado en la rodera acumulada (`PRD`).
+- **Indicadores evaluados:**
+  - $I_1 = \\frac{1}{\\text{PRD} \\cdot \\text{WTS}}$ — indicador simplificado basado en parámetros normativos (recomendado para BMD).
+  - $I_2 = \\frac{\\Phi}{\\text{PRD} \\cdot \\text{WTS}}$ — índice RDI completo con factor de forma ($\\Phi$).
+- **Diagnóstico del factor de forma ($\\Phi$):** $\\Phi > 0,75$ indica estabilización inicial rápida; $\\Phi \\approx 0,50$ crecimiento lineal continuo; $\\Phi < 0,60$ alerta de posible entrada en fase terciaria.
+                """
+            )
+
+        etiquetas_params_pista = {
+            'PRD': 'PRD (%) — Profundidad proporcional de rodera',
+            'WTS': 'WTS (mm/10³ ciclos) — Velocidad de deformación',
+            'RD': 'RD (mm) — Profundidad de rodera',
+            'Factor_forma': 'Factor de forma (Φ)'
+        }
+        etiquetas_ind_pista = {
+            'I1': 'I₁ = 1 / (PRD · WTS) — Simplificado',
+            'I2': 'I₂ = Φ / (PRD · WTS) — RDI con Φ'
+        }
+        params_pista_disp = [k for k in etiquetas_params_pista.keys() if k in df_pista.columns]
+        ind_pista_disp = [k for k in etiquetas_ind_pista.keys() if k in df_pista.columns]
+
+        # ---------------------------------------------------------
+        # 4.1 ANÁLISIS DE PARÁMETROS: GRÁFICO DE BARRAS POR MEZCLA (RA)
+        # ---------------------------------------------------------
+        st.subheader("4.1. Análisis de Parámetros de Pista")
+
+        if params_pista_disp:
+            param_bar_pista = st.selectbox(
+                "Selecciona el parámetro de pista (Eje Y):",
+                params_pista_disp,
+                format_func=lambda k: etiquetas_params_pista[k],
+                key="pista_bar_param_41"
+            )
+
+            df_pista_41 = df_pista.sort_values(['Mezcla', 'RAP', 'Envejecimiento']).copy()
+            fmt_41 = '.4f' if param_bar_pista == 'WTS' else ('.2f' if param_bar_pista == 'PRD' else '.3f')
+
+            fig_pista_41 = px.bar(
+                df_pista_41, x='Todas', y=param_bar_pista, color='Mezcla_RAP',
+                barmode='relative', text_auto=fmt_41,
+                hover_data=['RAP', 'Envejecimiento'],
+                labels={
+                    'Todas': 'Mezcla y Estado',
+                    param_bar_pista: etiquetas_params_pista[param_bar_pista],
+                    'Mezcla_RAP': 'Mezcla (RA)'
+                },
+                color_discrete_sequence=['#1b365d', '#2e86c1', '#e67e22', '#27ae60', '#8e44ad', '#c0392b']
+            )
+
+            # Líneas de evolución Control -> E2
+            for m in df_pista_41['Mezcla'].dropna().unique():
+                for r in df_pista_41['RAP'].dropna().unique():
+                    df_c = df_pista_41[(df_pista_41['Mezcla'] == m) & (df_pista_41['RAP'] == r) & (df_pista_41['Envejecimiento'] == 'Control')]
+                    df_e = df_pista_41[(df_pista_41['Mezcla'] == m) & (df_pista_41['RAP'] == r) & (df_pista_41['Envejecimiento'] == 'E2')]
+                    if not df_c.empty and not df_e.empty:
+                        fig_pista_41.add_trace(go.Scatter(
+                            x=[df_c['Todas'].iloc[0], df_e['Todas'].iloc[0]],
+                            y=[df_c[param_bar_pista].mean(), df_e[param_bar_pista].mean()],
+                            mode='lines+markers',
+                            line=dict(width=2.5, dash='dot', color='rgba(50,50,50,0.85)'),
+                            marker=dict(size=7, color='black'),
+                            showlegend=False,
+                            hoverinfo='skip'
+                        ))
+
+            fig_pista_41.update_layout(height=450, xaxis_tickangle=-25, yaxis=dict(rangemode='tozero'))
+            st.plotly_chart(fig_pista_41, use_container_width=True)
+
+        st.markdown("---")
+
+        # ---------------------------------------------------------
+        # 4.2 MATRIZ DE CORRELACIÓN ENTRE PARÁMETROS
+        # ---------------------------------------------------------
+        st.subheader("4.2. Matriz de Correlación entre Parámetros de Pista")
+
+        col_cor_p1, col_cor_p2 = st.columns([1.1, 1.1])
+
+        with col_cor_p1:
+            if len(params_pista_disp) >= 2:
+                corr_params = df_pista[params_pista_disp].corr(method='pearson')
+                fig_heat_params = px.imshow(
+                    corr_params, text_auto='.3f', color_continuous_scale='RdBu_r',
+                    zmin=-1, zmax=1, aspect='auto',
+                    title="Matriz de Correlación de Pearson (Parámetros)"
+                )
+                fig_heat_params.update_layout(height=380)
+                st.plotly_chart(fig_heat_params, use_container_width=True)
+
+        with col_cor_p2:
+            st.markdown("**Detalle de Correlaciones por Pares (Pearson y Spearman)**")
+            pares_params = [
+                ('PRD', 'WTS', 'PRD vs. WTS'),
+                ('WTS', 'Factor_forma', 'WTS vs. Φ'),
+                ('PRD', 'Factor_forma', 'PRD vs. Φ'),
+                ('RD', 'PRD', 'RD vs. PRD'),
+                ('RD', 'WTS', 'RD vs. WTS'),
+                ('RD', 'Factor_forma', 'RD vs. Φ')
+            ]
+            filas_cor_p = []
+            for c1, c2, lbl in pares_params:
+                if {c1, c2}.issubset(df_pista.columns):
+                    sub_c = df_pista[[c1, c2]].dropna()
+                    if len(sub_c) >= 3:
+                        r_v, p_v = pearsonr(sub_c[c1], sub_c[c2])
+                        rho_v, _ = spearmanr(sub_c[c1], sub_c[c2])
+                        filas_cor_p.append({
+                            'Par de parámetros': lbl,
+                            'Pearson (r)': r_v,
+                            'p-value': p_v,
+                            'Spearman (ρ)': rho_v
+                        })
+
+            if filas_cor_p:
+                df_cor_p_tbl = pd.DataFrame(filas_cor_p)
+
+                def highlight_p_cor(val):
+                    if pd.isna(val):
+                        return ''
+                    return 'background-color: rgba(46, 204, 113, 0.2)' if val < 0.05 else ''
+
+                st.dataframe(
+                    df_cor_p_tbl.style
+                    .map(highlight_p_cor, subset=['p-value'])
+                    .format({'Pearson (r)': '{:+.3f}', 'p-value': '{:.4f}', 'Spearman (ρ)': '{:+.3f}'}),
+                    use_container_width=True, height=280
+                )
+
+        st.markdown("---")
+
+        # ---------------------------------------------------------
+        # 4.3 PRESENTACIÓN DE LOS DOS ÍNDICES (I1 e I2)
+        # ---------------------------------------------------------
+        st.subheader("4.3. Presentación de Indicadores de Resistencia a Roderas (I₁ e I₂)")
+
+        col_idx1, col_idx2 = st.columns([1.25, 1.15])
+
+        with col_idx1:
+            if ind_pista_disp:
+                ind_bar_sel = st.selectbox(
+                    "Indicador a visualizar:",
+                    ind_pista_disp,
+                    format_func=lambda k: etiquetas_ind_pista[k],
+                    key="pista_ind_bar"
+                )
+
+                df_pista_43 = df_pista.sort_values(['Mezcla', 'RAP', 'Envejecimiento']).copy()
+
+                fig_ind_bar = px.bar(
+                    df_pista_43, x='Todas', y=ind_bar_sel, color='Mezcla_RAP',
+                    barmode='relative', text_auto='.3f',
+                    color_discrete_sequence=['#1b365d', '#2e86c1', '#e67e22', '#27ae60', '#8e44ad', '#c0392b'],
+                    labels={
+                        'Todas': 'Mezcla y Estado',
+                        ind_bar_sel: etiquetas_ind_pista[ind_bar_sel],
+                        'Mezcla_RAP': 'Mezcla (RA)'
+                    }
+                )
+
+                # Líneas de evolución Control -> E2
+                for m in df_pista_43['Mezcla'].dropna().unique():
+                    for r in df_pista_43['RAP'].dropna().unique():
+                        df_c = df_pista_43[(df_pista_43['Mezcla'] == m) & (df_pista_43['RAP'] == r) & (df_pista_43['Envejecimiento'] == 'Control')]
+                        df_e = df_pista_43[(df_pista_43['Mezcla'] == m) & (df_pista_43['RAP'] == r) & (df_pista_43['Envejecimiento'] == 'E2')]
+                        if not df_c.empty and not df_e.empty:
+                            fig_ind_bar.add_trace(go.Scatter(
+                                x=[df_c['Todas'].iloc[0], df_e['Todas'].iloc[0]],
+                                y=[df_c[ind_bar_sel].mean(), df_e[ind_bar_sel].mean()],
+                                mode='lines+markers',
+                                line=dict(width=2.5, dash='dot', color='rgba(50,50,50,0.85)'),
+                                marker=dict(size=7, color='black'),
+                                showlegend=False,
+                                hoverinfo='skip'
+                            ))
+
+                fig_ind_bar.update_layout(height=430, xaxis_tickangle=-25)
+                st.plotly_chart(fig_ind_bar, use_container_width=True)
+
+        with col_idx2:
+            st.markdown("**Tabla Maestra de Parámetros e Indicadores (I₁ e I₂)**")
+            cols_pista_show = [
+                c for c in ['Mezcla', 'RAP', 'Envejecimiento', 'RD', 'PRD', 'WTS', 'Factor_forma', 'I1', 'I2']
+                if c in df_pista.columns
+            ]
+
+            def highlight_phi(val):
+                if pd.isna(val):
+                    return ''
+                if val < 0.60:
+                    return 'background-color: rgba(231, 76, 60, 0.25); font-weight: bold'
+                return ''
+
+            fmt_pista = {
+                'RD': '{:.3f}',
+                'PRD': '{:.2f}',
+                'WTS': '{:.4f}',
+                'Factor_forma': '{:.3f}',
+                'I1': '{:.3f}',
+                'I2': '{:.3f}'
+            }
+            styler_pista = df_pista[cols_pista_show].style.format(
+                {k: v for k, v in fmt_pista.items() if k in cols_pista_show},
+                na_rep="-"
+            )
+            if 'Factor_forma' in cols_pista_show:
+                styler_pista = styler_pista.map(highlight_phi, subset=['Factor_forma'])
+
+            st.dataframe(styler_pista, use_container_width=True, height=340)
+            st.caption("Se resalta en rojo cualquier mezcla con Factor de forma (Φ) < 0,60 por posible entrada en fase terciaria.")
+
+        st.markdown("---")
+
+        # ---------------------------------------------------------
+        # 4.4 RESOLUCIÓN DE EMPATES
+        # ---------------------------------------------------------
+        st.subheader("4.4. Poder Discriminatorio y Resolución de Empates")
+        st.markdown(
+            "Comparativa entre un parámetro clásico de rodera y los indicadores compuestos (**I₁** o **I₂**) "
+            "para comprobar cómo se separan las mezclas con similar profundidad final pero distinta velocidad de fluencia (`WTS`)."
+        )
+
+        col_ctrl_emp1, col_ctrl_emp2, col_ctrl_emp3 = st.columns([1, 1, 1.4])
+        with col_ctrl_emp1:
+            param_clasico = st.selectbox(
+                "Parámetro clásico (Izquierda):",
+                [c for c in ['PRD', 'RD'] if c in df_pista.columns],
+                key="emp_clasico"
+            )
+        with col_ctrl_emp2:
+            ind_comp = st.selectbox(
+                "Indicador compuesto (Derecha):",
+                ind_pista_disp,
+                format_func=lambda k: etiquetas_ind_pista[k],
+                key="emp_compuesto"
+            )
+        with col_ctrl_emp3:
+            vmin_c = float(df_pista[param_clasico].min())
+            vmax_c = float(df_pista[param_clasico].max())
+            default_low = 4.8 if param_clasico == 'PRD' else round(vmin_c + (vmax_c - vmin_c) * 0.3, 2)
+            default_high = 5.4 if param_clasico == 'PRD' else round(vmin_c + (vmax_c - vmin_c) * 0.7, 2)
+            rango_empate = st.slider(
+                f"Rango de empate a destacar en {param_clasico}:",
+                min_value=round(max(0.0, vmin_c - 0.5), 2),
+                max_value=round(vmax_c + 0.5, 2),
+                value=(
+                    max(round(max(0.0, vmin_c - 0.5), 2), default_low),
+                    min(round(vmax_c + 0.5, 2), default_high)
+                ),
+                step=0.1,
+                key="emp_rango"
+            )
+
+        df_emp = df_pista.copy()
+        df_emp['Grupo_Empate'] = np.where(
+            (df_emp[param_clasico] >= rango_empate[0]) & (df_emp[param_clasico] <= rango_empate[1]),
+            f"Empate en {param_clasico} ({rango_empate[0]:.1f}–{rango_empate[1]:.1f})",
+            "Resto de mezclas"
+        )
+        color_empate = {
+            f"Empate en {param_clasico} ({rango_empate[0]:.1f}–{rango_empate[1]:.1f})": "#e67e22",
+            "Resto de mezclas": "#1b365d"
+        }
+
+        col_emp_l, col_emp_r = st.columns(2)
+        with col_emp_l:
+            fig_emp_l = px.bar(
+                df_emp, x='Etiqueta_Corta', y=param_clasico, color='Grupo_Empate',
+                barmode='relative', text_auto='.2f', color_discrete_map=color_empate,
+                title=f"Parámetro clásico: {param_clasico} (menor es mejor)",
+                labels={'Etiqueta_Corta': '', param_clasico: f"{param_clasico} ({'%' if param_clasico == 'PRD' else 'mm'})", 'Grupo_Empate': ''}
+            )
+            media_emp = df_emp[df_emp['Grupo_Empate'].str.startswith('Empate')][param_clasico].mean()
+            if not pd.isna(media_emp):
+                fig_emp_l.add_hline(y=media_emp, line_dash="dot", line_color="#e67e22", line_width=2)
+            fig_emp_l.update_layout(height=400, xaxis_tickangle=-25, legend=dict(orientation="h", y=-0.28, x=0.5, xanchor="center"))
+            st.plotly_chart(fig_emp_l, use_container_width=True)
+
+        with col_emp_r:
+            fig_emp_r = px.bar(
+                df_emp, x='Etiqueta_Corta', y=ind_comp, color='Grupo_Empate',
+                barmode='relative', text_auto='.2f', color_discrete_map=color_empate,
+                title=f"Indicador {ind_comp} (mayor es mejor)",
+                labels={'Etiqueta_Corta': '', ind_comp: ind_comp, 'Grupo_Empate': ''}
+            )
+            fig_emp_r.update_layout(height=400, xaxis_tickangle=-25, legend=dict(orientation="h", y=-0.28, x=0.5, xanchor="center"))
+            st.plotly_chart(fig_emp_r, use_container_width=True)
+
+        df_solo_emp = df_emp[df_emp['Grupo_Empate'].str.startswith('Empate')].copy()
+        if len(df_solo_emp) >= 2 and {'I1', 'I2'}.issubset(df_solo_emp.columns):
+            st.markdown(f"**Detalle de separación en las {len(df_solo_emp)} mezclas empatadas (ratio respecto al mínimo del grupo):**")
+            df_ratio = df_solo_emp[['Mezcla', 'RAP', 'Envejecimiento', 'PRD', 'WTS', 'Factor_forma', 'I1', 'I2']].copy()
+            for col_i in ['I1', 'I2']:
+                min_i = df_ratio[col_i].min()
+                df_ratio[f'{col_i} (ratio)'] = df_ratio[col_i].apply(lambda v: f"{v:.3f} ({v/min_i:.2f}x)" if min_i > 0 else f"{v:.3f}")
+            st.dataframe(
+                df_ratio[['Mezcla', 'RAP', 'Envejecimiento', 'PRD', 'WTS', 'Factor_forma', 'I1 (ratio)', 'I2 (ratio)']]
+                .style.format({'PRD': '{:.2f}', 'WTS': '{:.4f}', 'Factor_forma': '{:.3f}'}),
+                use_container_width=True
+            )
+
+        st.markdown("---")
+
+        # ---------------------------------------------------------
+        # 4.5 PESO REAL DE CADA PARÁMETRO EN EL ÍNDICE (ESCALA LOG)
+        # ---------------------------------------------------------
+        st.subheader("4.5. Peso Real de cada Parámetro en el Índice (Escala Logarítmica)")
+        st.markdown(
+            r"En un índice multiplicativo $\ln(\text{RDI}) = \ln(\Phi) - \ln(\text{PRD}) - \ln(\text{WTS})$, "
+            r"el peso efectivo de cada variable viene dado por su desviación estándar logarítmica $\sigma(\ln X)$."
+        )
+
+        params_peso = [c for c in ['WTS', 'PRD', 'Factor_forma'] if c in df_pista.columns]
+        params_tabla = [c for c in ['WTS', 'PRD', 'Factor_forma', 'RD'] if c in df_pista.columns]
+
+        filas_peso = []
+        for col in params_tabla:
+            vals = df_pista[col].dropna()
+            vals_pos = vals[vals > 0]
+            if len(vals_pos) >= 2:
+                vmin, vmax = vals_pos.min(), vals_pos.max()
+                ratio_mm = vmax / vmin
+                cv_pct = (vals_pos.std(ddof=1) / vals_pos.mean()) * 100.0
+                sigma_ln = float(np.log(vals_pos).std(ddof=1))
+                filas_peso.append({
+                    'Parámetro': col,
+                    'Mínimo': vmin,
+                    'Máximo': vmax,
+                    'Máx/Mín': ratio_mm,
+                    'CV (%)': cv_pct,
+                    'σ(ln X)': sigma_ln
+                })
+
+        if filas_peso:
+            df_peso_all = pd.DataFrame(filas_peso)
+            df_peso_idx = df_peso_all[df_peso_all['Parámetro'].isin(params_peso)].sort_values('σ(ln X)', ascending=True).copy()
+
+            col_w1, col_w2 = st.columns([1.15, 1.15])
+            with col_w1:
+                color_peso = {
+                    'WTS': '#1b365d',
+                    'PRD': '#5499c7',
+                    'Factor_forma': '#e67e22'
+                }
+                df_peso_idx['Texto'] = df_peso_idx.apply(lambda r: f"σ(ln) = {r['σ(ln X)']:.3f} (CV = {r['CV (%)']:.1f}%)", axis=1)
+                fig_peso = px.bar(
+                    df_peso_idx, x='σ(ln X)', y='Parámetro', orientation='h',
+                    text='Texto', color='Parámetro', color_discrete_map=color_peso,
+                    title="Contribución efectiva al índice: σ(ln X)"
+                )
+                fig_peso.update_traces(textposition='outside', cliponaxis=False)
+                fig_peso.update_layout(
+                    height=340, showlegend=False,
+                    xaxis=dict(range=[0, df_peso_idx['σ(ln X)'].max() * 1.55], title="Desviación estándar logarítmica σ(ln X)"),
+                    yaxis_title=""
+                )
+                st.plotly_chart(fig_peso, use_container_width=True)
+
+            with col_w2:
+                st.markdown("**Resumen Estadístico de Dispersión (incluye RD como referencia)**")
+                st.dataframe(
+                    df_peso_all.style.format({
+                        'Mínimo': '{:.4f}',
+                        'Máximo': '{:.4f}',
+                        'Máx/Mín': '{:.2f}x',
+                        'CV (%)': '{:.1f}%',
+                        'σ(ln X)': '{:.3f}'
+                    }),
+                    use_container_width=True, height=230
+                )
+
+        st.markdown("---")
+
+        # ---------------------------------------------------------
+        # 4.6 CORRELACIÓN ENTRE INDICADORES (I1 vs. I2)
+        # ---------------------------------------------------------
+        st.subheader("4.6. Correlación entre Indicadores (I₁ vs. I₂)")
+
+        if {'I1', 'I2'}.issubset(df_pista.columns):
+            df_i12 = df_pista.dropna(subset=['I1', 'I2']).copy()
+            if len(df_i12) >= 3:
+                r_12, p_12 = pearsonr(df_i12['I1'], df_i12['I2'])
+                rho_12, _ = spearmanr(df_i12['I1'], df_i12['I2'])
+
+                slope, intercept = np.polyfit(df_i12['I1'], df_i12['I2'], 1)
+                x_line = np.linspace(0, df_i12['I1'].max() * 1.08, 50)
+                y_line = slope * x_line + intercept
+
+                col_i12_l, col_i12_r = st.columns([1.6, 1])
+
+                with col_i12_l:
+                    fig_i12 = go.Figure()
+                    fig_i12.add_trace(go.Scatter(
+                        x=x_line, y=y_line, mode='lines',
+                        line=dict(color='#e67e22', dash='dash', width=2),
+                        name='Regresión lineal', hoverinfo='skip'
+                    ))
+                    fig_i12.add_trace(go.Scatter(
+                        x=df_i12['I1'], y=df_i12['I2'],
+                        mode='markers+text',
+                        text=df_i12['Etiqueta_Corta'],
+                        textposition='top center',
+                        marker=dict(size=12, color='#1b365d', line=dict(width=1.2, color='white')),
+                        name='Mezclas',
+                        hovertemplate="<b>%{text}</b><br>I₁: %{x:.3f}<br>I₂ (RDI): %{y:.3f}<extra></extra>"
+                    ))
+                    fig_i12.add_annotation(
+                        x=0.05, y=0.95, xref='paper', yref='paper',
+                        text=f"<b>Pearson r = {r_12:.3f}</b> (p = {p_12:.4f})<br><b>Spearman ρ = {rho_12:.3f}</b>",
+                        showarrow=False, align='left',
+                        bgcolor='rgba(255,255,255,0.9)', bordercolor='#cccccc', borderwidth=1
+                    )
+                    fig_i12.update_layout(
+                        title="Correlación entre Indicador Simplificado (I₁) y RDI con Φ (I₂)",
+                        xaxis_title="I₁ = 1 / (PRD · WTS)",
+                        yaxis_title="I₂ = Φ / (PRD · WTS) (RDI)",
+                        xaxis=dict(rangemode='tozero'),
+                        yaxis=dict(rangemode='tozero'),
+                        height=450, showlegend=False
+                    )
+                    st.plotly_chart(fig_i12, use_container_width=True)
+
+                with col_i12_r:
+                    st.markdown("**Resumen de Equivalencia (I₁ vs. I₂)**")
+                    m1, m2 = st.columns(2)
+                    m1.metric("Pearson (r)", f"{r_12:.4f}")
+                    m2.metric("Spearman (ρ)", f"{rho_12:.3f}")
+                    st.metric("p-value (Pearson)", f"{p_12:.2e}" if p_12 < 0.001 else f"{p_12:.4f}")
+                    st.info(
+                        f"Con **n = {len(df_i12)}** mezclas, el ajuste lineal es "
+                        f"$I_2 = {slope:.3f} \\cdot I_1 {intercept:+.3f}$. "
+                        "Un valor de Spearman ρ = 1,000 confirma que ambos indicadores ordenan las mezclas de forma idéntica."
+                    )
+            else:
+                st.warning("Se necesitan al menos 3 mezclas para calcular la correlación entre I₁ e I₂.")
+
+# --- PESTAÑA 5: DIAGRAMA BMD CON ZONAS PG-3 (CLIMA MEDIO) Y ESCALA DE DURABILIDAD ---
+with tab_bmd:
+    st.header("5. Diagrama de Interacción BMD (I₁ vs. SMCI) — Zonas PG-3 (Clima Medio)")
+    st.markdown(
+        r"Trayectoria de envejecimiento (`Control → E2`) empleando el indicador simplificado "
+        r"$I_1 = \frac{1}{\text{PRD} \cdot \text{WTS}}$, los umbrales de categoría de tráfico del **PG-3 (Zona Térmica Estival Media)** "
+        r"y el color de cada flecha según la **Durabilidad BMD** (escala **50 % rojo** a **100 % verde**)."
+    )
+
+    # Escala continua con mayor contraste en la zona media
+    DUR_COLORSCALE = [
+        [0.00, '#c0392b'],  # 50% - Rojo intenso (Nada durable)
+        [0.25, '#e67e22'],  # 62.5% - Naranja
+        [0.50, '#f1c40f'],  # 75% - Amarillo intenso (Moderada)
+        [0.75, '#52be80'],  # 87.5% - Verde medio
+        [1.00, '#1e8449']   # 100% - Verde oscuro (Muy durable)
+    ]
+
+    if df_pista is None or df_pista.empty or 'I1' not in df_pista.columns:
+        st.warning("No se encontró el archivo de pista o faltan columnas necesarias (`PRD`, `WTS`) para calcular I₁.")
+    elif COL_IDX not in df.columns:
+        st.warning(f"No se pudo calcular el {LBL_IDX} (verifica que 'datos_brutos.xlsx' esté disponible para calcular el centroide pre-pico).")
+    else:
+        df_smci_grp = (
+            df.dropna(subset=[COL_IDX])
+            .groupby(['Mezcla', 'RAP', 'Envejecimiento'], as_index=False)[COL_IDX]
+            .mean()
+            .rename(columns={COL_IDX: 'SMCI'})
+        )
+
+        df_bmd = pd.merge(df_pista, df_smci_grp, on=['Mezcla', 'RAP', 'Envejecimiento'], how='inner')
+
+        # Informar si hay mezclas de pista sin datos aún en parametros_mezclas.xlsx
+        claves_pista = set(zip(df_pista['Mezcla'], df_pista['RAP'], df_pista['Envejecimiento']))
+        claves_bmd = set(zip(df_bmd['Mezcla'], df_bmd['RAP'], df_bmd['Envejecimiento']))
+        sin_smci = sorted(claves_pista - claves_bmd)
+        if sin_smci:
+            txt_pend = ", ".join([f"{m} ({r}, {e})" for m, r, e in sin_smci])
+            st.info(f"Mezclas presentes en pista aún sin datos de tracción indirecta (SMCI): **{txt_pend}**.")
+
+        if df_bmd.empty:
+            st.warning("No hay coincidencias entre las mezclas de pista y 'parametros_mezclas.xlsx'.")
+        else:
+            piv_i1 = df_bmd.pivot(index=['Mezcla', 'Tipo_Mezcla', 'RAP', 'Mezcla_RAP'], columns='Envejecimiento', values='I1').reset_index()
+            piv_smci = df_bmd.pivot(index=['Mezcla', 'Tipo_Mezcla', 'RAP', 'Mezcla_RAP'], columns='Envejecimiento', values='SMCI').reset_index()
+
+            if {'Control', 'E2'}.issubset(piv_i1.columns) and {'Control', 'E2'}.issubset(piv_smci.columns):
+                df_vec = pd.merge(
+                    piv_i1.rename(columns={'Control': 'I1_Control', 'E2': 'I1_E2'}),
+                    piv_smci.rename(columns={'Control': 'SMCI_Control', 'E2': 'SMCI_E2'}),
+                    on=['Mezcla', 'Tipo_Mezcla', 'RAP', 'Mezcla_RAP']
+                ).dropna(subset=['I1_Control', 'I1_E2', 'SMCI_Control', 'SMCI_E2']).reset_index(drop=True)
+
+                df_vec['Retencion_I1 (%)'] = (df_vec['I1_E2'] / df_vec['I1_Control']) * 100
+                df_vec['Retencion_SMCI (%)'] = (df_vec['SMCI_E2'] / df_vec['SMCI_Control']) * 100
+
+                # Cálculo de durabilidad BMD basada en la longitud relativa normalizada de la flecha Control -> E2
+                delta_i1_rel = (df_vec['I1_E2'] - df_vec['I1_Control']).abs() / df_vec['I1_Control'].replace(0, np.nan)
+                delta_smci_rel = (df_vec['SMCI_E2'] - df_vec['SMCI_Control']).abs() / df_vec['SMCI_Control'].replace(0, np.nan)
+                df_vec['Longitud_Rel (%)'] = np.sqrt((delta_i1_rel**2 + delta_smci_rel**2) / 2.0) * 100.0
+                df_vec['Durabilidad_BMD (%)'] = np.clip(100.0 - df_vec['Longitud_Rel (%)'], 0.0, 100.0)
+
+                # Controles superiores: Tipo de capa PG-3 (Clima Medio) + umbral SMCI
+                col_pg1, col_pg2 = st.columns([1.6, 1])
+                with col_pg1:
+                    capa_pg3 = st.radio(
+                        "Tipo de capa según PG-3 (Zona Térmica Estival Media):",
+                        [
+                            "Rodadura e Intermedia (Tabla 542.13.a)",
+                            "Capa de Base (Tabla 542.13.b)"
+                        ],
+                        horizontal=True,
+                        key="pg3_capa_bmd"
+                    )
+                with col_pg2:
+                    default_smci_thr = round(float(df_vec[['SMCI_Control', 'SMCI_E2']].min(axis=1).median()), 2)
+                    thr_smci = st.number_input(
+                        "Umbral mínimo SMCI (Eje Y - Fisuración):",
+                        min_value=0.0, value=default_smci_thr, step=0.1, key="thr_smci_bmd_pg3"
+                    )
+
+                # Definición de zonas PG-3 para Clima Medio usando I1 = 1 / (PRD * WTS) con PRD = 5%
+                if capa_pg3 == "Rodadura e Intermedia (Tabla 542.13.a)":
+                    lim_t2 = 1.0 / (5.0 * 0.15)   # 1.333
+                    lim_t1 = 1.0 / (5.0 * 0.10)   # 2.000
+                    lim_t0 = 1.0 / (5.0 * 0.07)   # 2.857
+                    max_x_bmd = max(df_bmd['I1'].max() * 1.25, lim_t0 * 1.35)
+
+                    zonas_pg3 = [
+                        (0.0,    lim_t2, "T3–T4 / Bajo tráfico", "rgba(231, 76, 60, 0.06)",  "#922b21", "I₁ < 1,333"),
+                        (lim_t2, lim_t1, "Zona T2",              "rgba(243, 156, 18, 0.09)", "#b9770e", "1,333 ≤ I₁ < 2,000"),
+                        (lim_t1, lim_t0, "Zona T1",              "rgba(52, 152, 219, 0.09)", "#1f618d", "2,000 ≤ I₁ < 2,857"),
+                        (lim_t0, max_x_bmd, "Zona T00 y T0",     "rgba(46, 204, 113, 0.10)", "#1e8449", "I₁ ≥ 2,857")
+                    ]
+                    cortes_x = [
+                        (lim_t2, "T2 (I₁ = 1,333)"),
+                        (lim_t1, "T1 (I₁ = 2,000)"),
+                        (lim_t0, "T00–T0 (I₁ = 2,857)")
+                    ]
+
+                    def clasificar_pg3(val):
+                        if val >= lim_t0:
+                            return "T00 y T0"
+                        if val >= lim_t1:
+                            return "T1"
+                        if val >= lim_t2:
+                            return "T2"
+                        return "T3–T4 (< T2)"
+                else:
+                    lim_t1 = 1.0 / (5.0 * 0.15)   # 1.333
+                    lim_t0 = 1.0 / (5.0 * 0.10)   # 2.000
+                    max_x_bmd = max(df_bmd['I1'].max() * 1.25, lim_t0 * 1.45)
+
+                    zonas_pg3 = [
+                        (0.0,    lim_t1, "T2–T4 (sin límite pista)", "rgba(231, 76, 60, 0.06)",  "#922b21", "I₁ < 1,333"),
+                        (lim_t1, lim_t0, "Zona T1",                  "rgba(52, 152, 219, 0.09)", "#1f618d", "1,333 ≤ I₁ < 2,000"),
+                        (lim_t0, max_x_bmd, "Zona T00 y T0",         "rgba(46, 204, 113, 0.10)", "#1e8449", "I₁ ≥ 2,000")
+                    ]
+                    cortes_x = [
+                        (lim_t1, "T1 (I₁ = 1,333)"),
+                        (lim_t0, "T00–T0 (I₁ = 2,000)")
+                    ]
+
+                    def clasificar_pg3(val):
+                        if val >= lim_t0:
+                            return "T00 y T0"
+                        if val >= lim_t1:
+                            return "T1"
+                        return "T2–T4 (< T1)"
+
+                max_y_bmd = max(df_bmd['SMCI'].max() * 1.25, thr_smci * 1.4, 1.0)
+
+                fig_flechas = go.Figure()
+
+                # Traza dummy para barra de escala continua 50% (rojo) -> 100% (verde)
+                fig_flechas.add_trace(go.Scatter(
+                    x=[None], y=[None],
+                    mode='markers',
+                    showlegend=False,
+                    hoverinfo='skip',
+                    marker=dict(
+                        colorscale=DUR_COLORSCALE,
+                        cmin=50,
+                        cmax=100,
+                        color=[50, 100],
+                        showscale=True,
+                        colorbar=dict(
+                            title=dict(text="<b>Durabilidad BMD</b><br>(cambio relativo)", side="top"),
+                            tickvals=[50, 60, 75, 90, 100],
+                            ticktext=[
+                                "≤ 50% — Nada durable",
+                                "60%",
+                                "75% — Moderada",
+                                "90%",
+                                "100% — Muy durable"
+                            ],
+                            len=0.82,
+                            thickness=18,
+                            x=1.02
+                        )
+                    )
+                ))
+
+                # Zona inferior de déficit a fisuración (SMCI < thr_smci)
+                if thr_smci > 0:
+                    fig_flechas.add_shape(
+                        type="rect", x0=0, y0=0, x1=max_x_bmd, y1=thr_smci,
+                        fillcolor="rgba(180, 180, 180, 0.12)", line=dict(width=0), layer="below"
+                    )
+                    fig_flechas.add_annotation(
+                        x=max_x_bmd * 0.5, y=thr_smci * 0.18,
+                        text="DÉFICIT A FISURACIÓN (SMCI < umbral)",
+                        showarrow=False,
+                        font=dict(size=10, color="rgba(120, 120, 120, 0.85)")
+                    )
+
+                # Zonas verticales de diseño por categoría PG-3 (por encima de thr_smci)
+                for x0, x1, nombre_z, fill_z, text_col, rango_txt in zonas_pg3:
+                    fig_flechas.add_shape(
+                        type="rect", x0=x0, y0=thr_smci, x1=x1, y1=max_y_bmd,
+                        fillcolor=fill_z, line=dict(width=0), layer="below"
+                    )
+                    fig_flechas.add_annotation(
+                        x=(x0 + x1) / 2.0,
+                        y=max_y_bmd * 0.95,
+                        text=f"<b>{nombre_z}</b><br><span style='font-size:10px'>{rango_txt}</span>",
+                        showarrow=False,
+                        font=dict(size=11, color=text_col)
+                    )
+
+                # Líneas verticales divisorias de categorías PG-3
+                for cx, lbl_c in cortes_x:
+                    fig_flechas.add_shape(
+                        type="line", x0=cx, y0=0, x1=cx, y1=max_y_bmd,
+                        line=dict(color="rgba(40, 40, 40, 0.70)", dash="dash", width=1.5),
+                        layer="below"
+                    )
+
+                # Línea horizontal de umbral mínimo SMCI
+                fig_flechas.add_shape(
+                    type="line", x0=0, y0=thr_smci, x1=max_x_bmd, y1=thr_smci,
+                    line=dict(color="#c0392b", dash="dash", width=2.0),
+                    layer="below"
+                )
+
+                # Puntos y flechas Control -> E2 con contorno limpio (punta rellena arrowhead=2)
+                for idx, row in df_vec.iterrows():
+                    etiqueta_mix = row['Mezcla_RAP']
+                    dur_val = float(row['Durabilidad_BMD (%)'])
+                    dur_norm = float(np.clip((dur_val - 50.0) / 50.0, 0.0, 1.0))
+                    color_flecha = pc.sample_colorscale(DUR_COLORSCALE, [dur_norm])[0]
+
+                    # Punto Control (círculo)
+                    fig_flechas.add_trace(go.Scatter(
+                        x=[row['I1_Control']], y=[row['SMCI_Control']],
+                        mode='markers+text',
+                        name=f"{etiqueta_mix} — Control",
+                        text=[f"{etiqueta_mix} (Control)"],
+                        textposition="top center",
+                        marker=dict(size=13, color='#1b365d', symbol='circle', line=dict(width=1.8, color='white')),
+                        hovertemplate=(
+                            f"<b>{etiqueta_mix} (Control)</b><br>"
+                            "I₁: %{x:.3f}<br>"
+                            "SMCI: %{y:.2f}<br>"
+                            f"PG-3: {clasificar_pg3(row['I1_Control'])}<extra></extra>"
+                        )
+                    ))
+
+                    # Punto E2 (rombo coloreado según durabilidad)
+                    fig_flechas.add_trace(go.Scatter(
+                        x=[row['I1_E2']], y=[row['SMCI_E2']],
+                        mode='markers+text',
+                        name=f"{etiqueta_mix} — E2",
+                        text=[f"{etiqueta_mix} (E2)"],
+                        textposition="bottom center",
+                        marker=dict(size=13, color=color_flecha, symbol='diamond', line=dict(width=1.6, color='black')),
+                        hovertemplate=(
+                            f"<b>{etiqueta_mix} (E2)</b><br>"
+                            "I₁: %{x:.3f}<br>"
+                            "SMCI: %{y:.2f}<br>"
+                            f"PG-3: {clasificar_pg3(row['I1_E2'])}<br>"
+                            f"<b>Durabilidad BMD: {dur_val:.1f}%</b><extra></extra>"
+                        )
+                    ))
+
+                    # Tooltip en el punto medio de la flecha
+                    mid_x = (row['I1_Control'] + row['I1_E2']) / 2.0
+                    mid_y = (row['SMCI_Control'] + row['SMCI_E2']) / 2.0
+                    fig_flechas.add_trace(go.Scatter(
+                        x=[mid_x], y=[mid_y],
+                        mode='markers',
+                        showlegend=False,
+                        marker=dict(size=16, color='rgba(0,0,0,0)'),
+                        hovertemplate=(
+                            f"<b>{etiqueta_mix} (Control → E2)</b><br>"
+                            f"Durabilidad BMD: <b>{dur_val:.1f}%</b><br>"
+                            f"Desplazamiento relativo: {row['Longitud_Rel (%)']:.1f}%<br>"
+                            f"Retención I₁: {row['Retencion_I1 (%)']:.1f}%<br>"
+                            f"Retención SMCI: {row['Retencion_SMCI (%)']:.1f}%<extra></extra>"
+                        )
+                    ))
+
+                    # 1) Flecha de contorno oscuro (punta rellena proporcionada)
+                    fig_flechas.add_annotation(
+                        x=row['I1_E2'], y=row['SMCI_E2'],
+                        ax=row['I1_Control'], ay=row['SMCI_Control'],
+                        xref='x', yref='y', axref='x', ayref='y',
+                        showarrow=True,
+                        arrowhead=2, arrowsize=1.0, arrowwidth=5.5,
+                        arrowcolor='#222222',
+                        standoff=10, startstandoff=8
+                    )
+
+                    # 2) Flecha interior coloreada según la escala de durabilidad
+                    fig_flechas.add_annotation(
+                        x=row['I1_E2'], y=row['SMCI_E2'],
+                        ax=row['I1_Control'], ay=row['SMCI_Control'],
+                        xref='x', yref='y', axref='x', ayref='y',
+                        showarrow=True,
+                        arrowhead=2, arrowsize=1.3, arrowwidth=3.2,
+                        arrowcolor=color_flecha,
+                        standoff=11, startstandoff=9
+                    )
+
+                fig_flechas.update_layout(
+                    title=f"Trayectoria de Envejecimiento BMD (Control → E2) — {capa_pg3}",
+                    xaxis_title="I₁ = 1 / (PRD · WTS) — Resistencia a Deformaciones Plásticas",
+                    yaxis_title=f"{LBL_IDX}",
+                    xaxis=dict(range=[0, max_x_bmd], rangemode='tozero'),
+                    yaxis=dict(range=[0, max_y_bmd], rangemode='tozero'),
+                    height=600,
+                    margin=dict(r=160),
+                    legend=dict(orientation="h", yanchor="bottom", y=-0.22, xanchor="center", x=0.45)
+                )
+                st.plotly_chart(fig_flechas, use_container_width=True)
+
+                # Tabla Resumen BMD con clasificación PG-3 y Durabilidad BMD
+                df_vec['PG3_Control'] = df_vec['I1_Control'].apply(clasificar_pg3)
+                df_vec['PG3_E2'] = df_vec['I1_E2'].apply(clasificar_pg3)
+
+                st.markdown("**Tabla Resumen BMD (I₁ vs. SMCI), Categoría PG-3 y Durabilidad de Trayectoria**")
+                cols_res_bmd = [
+                    'Mezcla', 'RAP',
+                    'I1_Control', 'PG3_Control', 'I1_E2', 'PG3_E2', 'Retencion_I1 (%)',
+                    'SMCI_Control', 'SMCI_E2', 'Retencion_SMCI (%)',
+                    'Longitud_Rel (%)', 'Durabilidad_BMD (%)'
+                ]
+
+                def color_durabilidad_celda(val):
+                    if pd.isna(val):
+                        return ''
+                    norm = float(np.clip((val - 50.0) / 50.0, 0.0, 1.0))
+                    rgb = pc.sample_colorscale(DUR_COLORSCALE, [norm])[0]
+                    rgba = rgb.replace('rgb(', 'rgba(').replace(')', ', 0.35)')
+                    return f'background-color: {rgba}; font-weight: bold'
+
+                st.dataframe(
+                    df_vec[cols_res_bmd].style
+                    .map(color_durabilidad_celda, subset=['Durabilidad_BMD (%)'])
+                    .format({
+                        'I1_Control': '{:.3f}',
+                        'I1_E2': '{:.3f}',
+                        'Retencion_I1 (%)': '{:.1f}%',
+                        'SMCI_Control': '{:.2f}',
+                        'SMCI_E2': '{:.2f}',
+                        'Retencion_SMCI (%)': '{:.1f}%',
+                        'Longitud_Rel (%)': '{:.1f}%',
+                        'Durabilidad_BMD (%)': '{:.1f}%'
+                    }),
+                    use_container_width=True
+                )
+            else:
+                st.warning("Se necesitan los estados 'Control' y 'E2' en ambos índices para construir el diagrama BMD.")
